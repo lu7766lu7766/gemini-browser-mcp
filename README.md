@@ -1,74 +1,44 @@
-# Gemini Browser MCP
+# Gemini & Muse Browser MCP
 
-MCP server that bridges **Claude Code** to **Google Gemini** via a Chrome extension — **no API keys required**.
+Use the signed-in Chrome web apps through a local MCP server. No API keys are required. The extension opens missing tabs in the background without taking focus. Chrome must be running and signed in to the service being used.
 
-Instead of using the Gemini API, it interacts with the Gemini web app directly, meaning you get all the features available in your browser: Flash, Pro, Extended thinking, uploads, and more.
+| MCP tool | What it does |
+| --- | --- |
+| `ask_gemini_web` | Ask Gemini in the selected tab, or open Gemini if needed. |
+| `ask_muse_web` | Ask a text question in the Muse side chat **agents調用**. |
+| `generate_muse_image` | Ask Muse for one image and download the resulting PNG, JPEG or WebP. |
+| `generate_muse_video` | Ask Muse for one video and download the resulting MP4 or WebM. |
 
-![Preview](preview.png)
+Each tool accepts one string argument. For example, call `generate_muse_image` with `{"prompt":"水彩風格的台灣山景，清晨薄霧"}`. Generation uses your Muse account quota. Use the generation tools when you want an automatic download. The text tool waits for text only.
 
----
+## Install or upgrade this fork
 
-## Features
+1. Run `npm ci --prefix gemini-bridge` from this checkout with Node.js 22 or newer.
+2. In Chrome 120+ open `chrome://extensions`, enable Developer mode and load the local `chrome-extension/` directory as an unpacked extension. For an upgrade, reload **Gemini & Muse Bridge**, approve the new Muse site and download permissions and refresh any existing Gemini or Muse tabs.
+3. Sign in to [Gemini](https://gemini.google.com/app) and/or [Muse](https://muse.ai/) in the same Chrome profile. You can then close those tabs.
+4. Configure a stdio MCP client to run `node /absolute/path/to/gemini-bridge/server.js`. This checkout includes a project configuration for clients launched in the repo root. For Claude Code, if no bridge is registered, run the following from the repo root.
 
-- **No API keys needed** — uses your existing browser session.
-- **Support for all models** (Flash, Pro, Extended thinking) via the official web UI.
-- **Dual setup** — auto-configures Claude Code.
-- **Extension Popup** to manage connected tabs, set active targets, and view the active model at a glance.
-
-![Selector UI](preview-extension.png)
-
----
-
-## Quick Start
-
-### 1. Install the Chrome Extension
-
-**Option A — Download a release:**  
-Grab the extension from the [GitHub releases page](https://github.com/Walkoud/gemini-browser-mcp/releases), unzip it, and load the folder in Chrome.
-
-**Option B — Use the repo directly:**  
-Clone the repository and load `chrome-extension/` as an unpacked extension:
-
-1. Go to `chrome://extensions/`
-2. Enable **Developer mode** (top-right toggle)
-3. Click **Load unpacked** (top-left button)
-4. Select the `chrome-extension/` folder from this repository
-
-Then open a tab on [gemini.google.com](https://gemini.google.com) and confirm you are logged in.
-
-### 2. Configure Claude Code
-
-Run the automatic installer:
-
-```bash
-npx gemini-browser-mcp
+```sh
+claude mcp add gemini-browser-mcp -- node "$PWD/gemini-bridge/server.js"
 ```
 
-This starts a local setup wizard that automatically registers the MCP server inside Claude Code.
+Restart the MCP client after upgrading. Run only one bridge on 127.0.0.1 port 8085. Both the server and Chrome extension should be version 1.2.0. An older upstream package or extension will not provide Muse support. Only use this on a trusted computer. Local programs can submit requests to the loopback WebSocket.
 
----
+## Muse side chat and downloads
 
-## Usage
+The extension reuses a tab already on **agents調用** or opens its own background tab. It looks for the exact sidebar title. If absent, it tries the New side chat control. In Muse versions that require a message to create a draft, it sends only the name `agents調用` in an empty `/thread/new` first, then attempts to rename the new chat. The actual prompt is sent only once the named conversation is selected at a non-main thread URL. Its path stays pinned for this Chrome session.
 
-In Claude Code, you can now use the `ask_gemini_web` tool directly:
+If setup fails, expand the sidebar, create or rename a single side chat to **agents調用**, select it and retry. If you changed accounts or deleted the pinned chat, reload the extension and refresh the tab. Leave the composer empty and avoid switching chats during requests. Only one request per service can run at a time. The bridge never approves Muse actions for you.
 
-```bash
-# Ask Gemini a question
-ask_gemini_web 1+1
+The media tools wait for a new attachment in the current reply, open the viewer and save the full-size, same-origin media to **Muse/** in Chrome's download directory. They report the final local path after Chrome confirms completion. A blocked download, unsupported format or changed page layout may require saving from the chat manually. Check the conversation and Chrome downloads before retrying a timeout to avoid duplicate charges. Set a long client tool timeout for media, up to 26 minutes.
 
-# Give it a task
-ask_gemini_web Explain quantum computing in simple terms
+## Test
+
+```sh
+cd gemini-bridge
+npm ci
+npx playwright-core install chromium
+npm test
 ```
 
-### Changing Models
-
-To switch models, just change it on the active Gemini tab in Chrome. The extension will automatically detect the active model (Flash, Pro, Extended) and adapt the timeouts accordingly (up to 10 minutes wait for Extended thinking).
-
----
-
-## Technical Details
-
-1. The Chrome extension connects to a local Node.js WebSocket server (port `8085`).
-2. Claude Code runs the MCP server on stdio.
-3. When you run `ask_gemini_web`, the MCP server relays the prompt to the Chrome extension.
-4. A content script injects the prompt, clicks send, waits for the response to stabilize in the DOM, and returns it to Claude.
+Tests use an isolated Chromium profile, temporary downloads and local pages that simulate Gemini and Muse. They exercise the real extension and stdio/WS bridge without an account or generation credits. They do not verify the live sites' current markup.

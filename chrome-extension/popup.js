@@ -16,6 +16,8 @@ function render(status) {
   renderServerStatus(status);
   renderMode(status);
   renderTabList(status);
+  document.getElementById('muse-status').textContent = status.museReady
+    ? 'Dedicated side chat selected' : 'Opens in the background on request';
   renderGlobalStatus(status);
 }
 
@@ -33,10 +35,11 @@ function renderMode(status) {
 
   el.innerHTML = `
     <div class="mode-display">
-      <span class="mode-model">${mode.model}</span>
+      <span class="mode-model"></span>
       <span class="mode-thinking ${thinkingClass}">${thinkingLabel}</span>
     </div>
   `;
+  el.querySelector('.mode-model').textContent = mode.model;
 }
 
 function renderServerStatus(status) {
@@ -58,7 +61,7 @@ function renderTabList(status) {
 
   if (!status.tabs || status.tabs.length === 0) {
     container.innerHTML =
-      '<div class="empty-state">No Gemini tabs open.<br>Open https://gemini.google.com</div>';
+      '<div class="empty-state">A background tab will open on request.</div>';
     return;
   }
 
@@ -106,23 +109,8 @@ function renderTabList(status) {
 
 function renderGlobalStatus(status) {
   const el = document.getElementById('global-status');
-  const connected = status.connected;
-  const hasTabs = status.tabs && status.tabs.length > 0;
-  const hasFocus = status.focusedTabId != null;
-
-  if (connected && hasTabs && hasFocus) {
-    el.className = 'global-status ok';
-    el.textContent = '✓ All good — Ready to relay prompts';
-  } else if (!connected) {
-    el.className = 'global-status err';
-    el.textContent = '✗ Server disconnected — Start server.js';
-  } else if (!hasTabs) {
-    el.className = 'global-status warn';
-    el.textContent = '⚠ No Gemini tab — Open gemini.google.com';
-  } else if (!hasFocus) {
-    el.className = 'global-status warn';
-    el.textContent = '⚠ No tab selected — Click a tab above';
-  }
+  el.className = 'global-status ' + (status.connected ? 'ok' : 'err');
+  el.textContent = status.connected ? 'Connected · Tabs open automatically' : 'Start the local bridge to connect';
 }
 
 function focusTab(tabId) {

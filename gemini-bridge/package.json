@@ -1,9 +1,9 @@
 {
   "name": "gemini-browser-mcp",
   "author": "Walkoud",
-  "version": "1.1.4",
+  "version": "1.2.0",
   "type": "module",
-  "description": "MCP server that bridges Claude Code to Google Gemini via a Chrome extension",
+  "description": "MCP bridge for Gemini and Muse chat, image and video generation via Chrome",
   "main": "server.js",
   "bin": {
     "gemini-browser-mcp": "cli.js"
@@ -30,5 +30,11 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
     "ws": "^8.16.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.1"
   }
 }

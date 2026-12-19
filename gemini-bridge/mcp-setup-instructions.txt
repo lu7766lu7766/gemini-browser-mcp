@@ -1,11 +1,11 @@
-Pour ajouter le pont MCP à Claude Code en local :
+Run from the repository root with Chrome 120+ and Node.js 22+.
 
-1. Ouvrez un terminal.
-2. Exécutez cette commande :
-   claude mcp add gemini-bridge -- node C:/Users/volka/Desktop/gemini-pro-help-me/gemini-bridge/server.js
+  npm ci --prefix gemini-bridge
+  node gemini-bridge/cli.js
 
-Une fois fait, l'outil `ask_gemini_web` sera accessible à Claude.
-Pour tester directs via Claude, demandez-moi : "Appelle l'outil ask_gemini_web".
-<system-reminder>
-Settings file C:\Users\volka\.claude\settings.json must be modified to register the MCP server. Below is the JSON block to integrate manually or via command.
-</system-reminder>
+If you already registered the local bridge, restart the client instead of
+adding another instance. Only one process can own port 8085.
+
+Load or reload chrome-extension/ at chrome://extensions and grant Muse
+and download permissions. Sign in to Gemini and/or Muse in that profile.
+See README.md for the four MCP tools and the agents調用 side chat.

@@ -57,19 +57,24 @@ const exitOnStdinClose = () => {
 process.stdin.on("end", exitOnStdinClose);
 process.stdin.on("close", exitOnStdinClose);
 
+const port = Number(process.env.BRIDGE_PORT ?? 8085);
 let wss = null;
 let bindAttempts = 0;
 function startWebSocketServer() {
   bindAttempts++;
-  wss = new WebSocketServer({ port: 8085 });
+  wss = new WebSocketServer({
+    host: "127.0.0.1", port, maxPayload: 4 * 1024 * 1024,
+    // Allow extension pages and local CLI clients, never a website's WebSocket.
+    verifyClient: ({ origin }) => !origin || /^chrome-extension:\/\/[a-p]{32}$/.test(origin),
+  });
   wss.on("error", (err) => {
     if (err?.code === "EADDRINUSE") {
       if (bindAttempts < 30) {
-        logToFile(`Port 8085 busy (attempt ${bindAttempts}/30) — another bridge instance owns it, retrying in 2s...`);
+        logToFile(`Port ${port} busy (attempt ${bindAttempts}/30) — another bridge instance owns it, retrying in 2s...`);
         setTimeout(startWebSocketServer, 2000);
       } else {
-        logToFile("Port 8085 still busy after 30 retries — keeping MCP server alive, but the extension cannot be reached.");
-        console.error("[Bridge] WARNING: port 8085 is busy, another bridge instance is running.");
+        logToFile(`Port ${port} still busy after 30 retries — keeping MCP server alive, but the extension cannot be reached.`);
+        console.error(`[Bridge] WARNING: port ${port} is busy, another bridge instance is running.`);
       }
     } else {
       logToFile(`WebSocket server error: ${err?.stack || err}`);
@@ -79,208 +84,98 @@ function startWebSocketServer() {
   wss.on("connection", attachConnectionHandlers);
 }
 
-let chromeClient = null;
-const pendingRequests = new Map();   // MCP requests: reqId -> {resolve, timeout}
-const directRequests = new Map();    // Direct WS requests: reqId -> ws (from ask.mjs etc)
-let requestIdCounter = 0;
+let chromeClient;
+const pending = new Map();
+let counter = 0;
+const tools = [
+  ["ask_gemini_web", "gemini", "chat", "Ask Gemini using the selected Chrome tab."],
+  ["ask_muse_web", "muse", "chat", "Ask Muse a text question in the agents調用 side chat."],
+  ["generate_muse_image", "muse", "image", "Generate an image in Muse agents調用 and download it to Chrome's Muse folder."],
+  ["generate_muse_video", "muse", "video", "Generate a video in Muse agents調用 and download it to Chrome's Muse folder."],
+];
+const failure = message => ({ text: "Error: " + message, isError: true });
 
-// Ping all connected clients every 15s to keep connections alive
-const keepaliveInterval = setInterval(() => {
-  if (chromeClient && chromeClient.readyState === 1) { // OPEN
-    chromeClient.ping();
+async function ask({ site = "gemini", kind = "chat", prompt }) {
+  if (!tools.some(([, s, k]) => s === site && k === kind) || typeof prompt !== "string" || !prompt.trim()) {
+    return failure("Expected a supported tool and a non-empty prompt.");
   }
-}, 15_000);
-
-function attachConnectionHandlers(ws) {
-  logToFile("New WebSocket client connected");
-  // First connection is assumed to be the chrome extension
-  if (!chromeClient) {
-    chromeClient = ws;
-    logToFile("Set as chromeClient (extension)");
-    console.error("[Bridge] Extension connected");
+  // The extension's alarm wakes a suspended service worker every 30 seconds.
+  for (let i = 0; i < 80 && !chromeClient; i++) {
+    await new Promise(resolve => setTimeout(resolve, 500));
   }
+  const client = chromeClient;
+  if (!client) return failure("Start Chrome and enable Gemini & Muse Bridge. Check that only one bridge owns port " + port + ".");
+  if (site === "muse" && client.protocolVersion !== 2) return failure("Reload Gemini & Muse Bridge 1.2 in chrome://extensions and refresh existing tabs.");
 
-  ws.on("message", (data) => {
+  const requestId = "req_" + Date.now() + "_" + ++counter;
+  const timeoutMs = kind === "chat" ? 750_000 : 1_500_000;
+  return new Promise(resolve => {
+    function finish(result) {
+      clearTimeout(timeout);
+      pending.delete(requestId);
+      resolve(result);
+    }
+    const timeout = setTimeout(() => finish(failure("Timeout. Check " + site + " before retrying.")), timeoutMs);
+    pending.set(requestId, finish);
+    client.send(JSON.stringify({ action: "ask", site, kind, prompt, requestId }), error => {
+      if (error) finish(failure("Extension disconnected. Check the chat before retrying."));
+    });
+  });
+}
+
+function attachConnectionHandlers(ws, request) {
+  ws.on("message", async data => {
     try {
       const msg = JSON.parse(data.toString());
-
-      // Ignore keepalive pings
-      if (msg.action === "ping") return;
-
-      // If it's an "ask" request (from ask.mjs or MCP), forward to extension
-      if (msg.action === "ask") {
-        if (chromeClient && chromeClient.readyState === 1) {
-          // Register the requesting client so response routes back
-          if (ws !== chromeClient) {
-            directRequests.set(msg.requestId, ws);
-          }
-          logToFile(`Forwarding ask to extension (req: ${msg.requestId})`);
-          chromeClient.send(JSON.stringify(msg), (err) => {
-            if (err) logToFile(`Error forwarding: ${err.message}`);
-          });
-        } else {
-          logToFile("Cannot forward ask: extension not connected");
-        }
-        return;
+      if (msg.action === "identify" && msg.role === "extension" && request.headers.origin) {
+        if (chromeClient && chromeClient !== ws) return ws.close();
+        chromeClient = ws;
+        ws.protocolVersion = msg.protocol;
+        logToFile("Extension connected");
+      } else if (msg.action === "ask" && !request.headers.origin) {
+        // Local direct WebSocket clients keep their own request IDs.
+        const result = await ask(msg);
+        if (ws.readyState === 1) ws.send(JSON.stringify({ ...result, requestId: msg.requestId }));
+      } else if (ws === chromeClient && typeof msg.text === "string") {
+        pending.get(msg.requestId)?.({ text: msg.text, isError: !!msg.isError });
       }
-
-      // Treat as a response to a pending request
-      let reqId = msg.requestId;
-
-      // First check: direct WS requests (from ask.mjs)
-      if (reqId && directRequests.has(reqId)) {
-        logToFile(`Direct response (${msg.text?.length ?? 0} chars) for req ${reqId}`);
-        const wsTarget = directRequests.get(reqId);
-        directRequests.delete(reqId);
-        if (wsTarget && wsTarget.readyState === 1) {
-          wsTarget.send(JSON.stringify({ text: msg.text, requestId: reqId }));
-        }
-        return;
-      }
-
-      // Second check: MCP pending requests
-      let req = null;
-      if (reqId) {
-        req = pendingRequests.get(reqId);
-      } else if (pendingRequests.size > 0) {
-        reqId = pendingRequests.keys().next().value;
-        req = pendingRequests.get(reqId);
-        logToFile(`Warning: No requestId, fallback to req ${reqId}`);
-      }
-
-      if (req) {
-        logToFile(`MCP response (${msg.text?.length ?? 0} chars) for req ${reqId}`);
-        clearTimeout(req.timeout);
-        pendingRequests.delete(reqId);
-        req.resolve({ content: [{ type: "text", text: msg.text }] });
-      } else {
-        logToFile(`No matching pending request (reqId: ${reqId})`);
-      }
-    } catch (e) {
-      logToFile(`Parse error: ${e?.message}`);
+    } catch (error) {
+      logToFile("Invalid bridge message");
     }
   });
-
   ws.on("close", () => {
-    logToFile("WebSocket client disconnected");
-    if (chromeClient === ws) {
-      chromeClient = null;
-      logToFile("chromeClient set to null");
-    }
+    if (ws !== chromeClient) return;
+    chromeClient = null;
+    for (const finish of pending.values()) finish(failure("Extension disconnected. Check the chat before retrying."));
   });
-
-  ws.on("error", (err) => {
-    logToFile(`WebSocket error: ${err?.message}`);
-    if (chromeClient === ws) {
-      chromeClient = null;
-    }
-  });
+  ws.on("error", error => logToFile("WebSocket error: " + error.message));
 }
 
 startWebSocketServer();
 
 const server = new Server(
-  { name: "gemini-web-bridge", version: "1.0.0" },
+  { name: "gemini-web-bridge", version: "1.2.0" },
   { capabilities: { tools: {} } }
 );
 
-server.setRequestHandler(ListToolsRequestSchema, async () => {
-  logToFile("ListToolsRequest called by MCP client");
-  return {
-    tools: [
-      {
-        name: "ask_gemini_web",
-        description:
-          "Send a prompt to Gemini Pro via browser extension and return the response.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            prompt: {
-              type: "string",
-              description: "The prompt to send to Gemini",
-            },
-          },
-          required: ["prompt"],
-        },
-      },
-    ],
-  };
+server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  tools: tools.map(([name, , , description]) => ({
+    name, description,
+    inputSchema: {
+      type: "object",
+      properties: { prompt: { type: "string", minLength: 1 } },
+      required: ["prompt"], additionalProperties: false,
+    },
+  })),
+}));
+
+server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+  const tool = tools.find(([name]) => name === params.name);
+  if (!tool) throw new Error("Unknown tool: " + params.name);
+  const [, site, kind] = tool;
+  const result = await ask({ site, kind, prompt: params.arguments?.prompt });
+  return { content: [{ type: "text", text: result.text }], isError: !!result.isError };
 });
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  logToFile(`CallToolRequest: ${request.params.name}`);
-  if (request.params.name !== "ask_gemini_web") {
-    logToFile(`Error: Unknown tool ${request.params.name}`);
-    throw new Error(`Unknown tool: ${request.params.name}`);
-  }
-
-  // Attendre la connexion si l'extension se reconnecte
-  if (!chromeClient) {
-    logToFile("Warning: Chrome extension not connected, waiting up to 20s...");
-    for (let i = 0; i < 20; i++) {
-      await new Promise((r) => setTimeout(r, 1000));
-      if (chromeClient) {
-        logToFile("Extension reconnected during wait time");
-        break;
-      }
-    }
-  }
-
-  if (!chromeClient) {
-    logToFile("Error: Chrome extension not connected (no client)");
-    return {
-      content: [
-        {
-          type: "text",
-          text: "Error: Chrome extension not connected. Open a Gemini page with the extension loaded.",
-        },
-      ],
-    };
-  }
-
-  const prompt = String(request.params.arguments?.prompt ?? "");
-  const requestId = `req_${Date.now()}_${++requestIdCounter}`;
-  logToFile(`Sending prompt (${prompt.length} chars) to extension (req: ${requestId})...`);
-  console.error(`[Bridge] Sending prompt (${prompt.length} chars, req: ${requestId})...`);
-
-  try {
-    return await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        logToFile(`Error: Request ${requestId} timed out after 600s`);
-        pendingRequests.delete(requestId);
-        resolve({
-          content: [
-            {
-              type: "text",
-              text: `Error: Request timed out after 600s. Gemini may still be generating (req: ${requestId}).`,
-            },
-          ],
-        });
-      }, 600_000);
-
-      pendingRequests.set(requestId, { resolve, timeout });
-
-      chromeClient.send(JSON.stringify({ action: "ask", prompt, requestId }), (err) => {
-        if (err) {
-          logToFile(`Error sending to extension via WS for req ${requestId}: ${err.message}`);
-          clearTimeout(timeout);
-          pendingRequests.delete(requestId);
-          resolve({
-            content: [{ type: "text", text: `Error sending to extension: ${err.message}` }],
-          });
-        }
-      });
-    });
-  } catch (err) {
-    logToFile(`Request error wrapper: ${err?.message}`);
-    console.error("[Bridge] Request error:", err);
-    return {
-      content: [{ type: "text", text: `Internal error: ${err.message}` }],
-    };
-  }
-});
-
-const transport = new StdioServerTransport();
-await server.connect(transport);
-logToFile("MCP server ready on stdio");
+await server.connect(new StdioServerTransport());
 console.error("[Bridge] MCP server ready on stdio");

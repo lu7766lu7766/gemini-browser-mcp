@@ -1,6 +1,11 @@
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.action === "inject") {
-    executeGeminiPrompt(message.prompt, message.requestId);
+  if (message.action === "probe") {
+    sendResponse({ site: "gemini", ready: !!findInput() });
+    return;
+  }
+  if (message.action === "inject" && message.site === "gemini") {
+    doInject(message.prompt).then(sendResponse, e => sendResponse({ text: "Error: " + e.message, isError: true }));
+    return true;
   }
   if (message.action === "getMode") {
     sendResponse(detectGeminiMode());
@@ -32,16 +37,7 @@ function detectGeminiMode() {
   }
 }
 
-async function executeGeminiPrompt(prompt, requestId) {
-  try {
-    await doInject(prompt, requestId);
-  } catch (e) {
-    console.error("[Gemini Bridge] Error:", e);
-    chrome.runtime.sendMessage({ action: "response", text: `Error: ${e.message}`, requestId });
-  }
-}
-
-async function doInject(prompt, requestId) {
+async function doInject(prompt) {
   const mode = detectGeminiMode();
   const timeoutMs = mode.extendedThinking ? 600_000 : 180_000;
   console.log(`[Gemini Bridge] Mode: ${mode.model}${mode.extendedThinking ? ' + Extended' : ''}, timeout: ${timeoutMs / 1000}s`);
@@ -53,7 +49,8 @@ async function doInject(prompt, requestId) {
   // 2. Count existing response containers before sending
   const initialCount = document.querySelectorAll(".response-container").length;
 
-  // 3. Paste prompt (clear leftovers from a previous unsent attempt first)
+  // Leave unsent drafts intact when reusing an existing tab.
+  if ((inputEl.innerText || inputEl.value || "").trim()) throw new Error("Gemini has an unsent draft");
   inputEl.focus();
   document.execCommand("selectAll", false, null);
   document.execCommand("delete", false, null);
@@ -79,12 +76,7 @@ async function doInject(prompt, requestId) {
   const response = await waitForNewResponse(initialCount, timeoutMs);
   if (!response) throw new Error("No response text extracted (timed out waiting for Gemini's reply)");
 
-  chrome.runtime.sendMessage({
-    action: "response",
-    text: response,
-    requestId,
-    mode
-  });
+  return { text: response, mode };
 }
 
 function findInput() {
@@ -164,9 +156,8 @@ async function waitForNewResponse(initialCount, timeoutMs) {
   return new Promise((resolve) => {
     let stableTimer = null;
     let lastText = "";
-    let lastChange = Date.now();
 
-    const obs = new MutationObserver(() => {
+    const check = () => {
       const containers = document.querySelectorAll(".response-container");
       if (containers.length <= initialCount) return;
 
@@ -179,18 +170,19 @@ async function waitForNewResponse(initialCount, timeoutMs) {
 
       if (text !== lastText) {
         lastText = text;
-        lastChange = Date.now();
         if (stableTimer) clearTimeout(stableTimer);
         stableTimer = setTimeout(() => {
           obs.disconnect();
+          clearTimeout(timeout);
           resolve(text);
         }, 3000);
       }
-    });
-
+    };
+    const obs = new MutationObserver(check);
+    check();
     obs.observe(document.body, { childList: true, subtree: true, characterData: true });
 
-    setTimeout(() => {
+    const timeout = setTimeout(() => {
       obs.disconnect();
       if (stableTimer) clearTimeout(stableTimer);
       // Only accept text from a NEW response container; never fall back to the whole page (sidebar/history leak).

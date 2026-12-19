@@ -25,11 +25,13 @@ if (args[0] === 'start') {
   console.log('');
   console.log('→ Configuring Claude Code...');
 
-  const { execSync } = await import('child_process');
+  const { execFileSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const server = fileURLToPath(new URL('./server.js', import.meta.url));
 
   try {
-    execSync(
-      'claude mcp add gemini-browser-mcp -- npx gemini-browser-mcp start',
+    execFileSync(
+      'claude', ['mcp', 'add', 'gemini-browser-mcp', '--', process.execPath, server],
       { stdio: 'inherit', timeout: 30000 }
     );
 
@@ -37,10 +39,9 @@ if (args[0] === 'start') {
     console.log('  ✓ Claude Code configured successfully!');
     console.log('');
     console.log('  Next steps:');
-    console.log('    1. Download the Chrome extension:');
-    console.log('       https://github.com/Walkoud/gemini-browser-mcp');
+    console.log('    1. Use the chrome-extension folder from this same checkout.');
     console.log('    2. Load it in Chrome at chrome://extensions/ (as unpacked)');
-    console.log('    3. Open https://gemini.google.com and log in');
+    console.log('    3. Sign in to https://gemini.google.com or https://muse.ai');
     console.log('    4. Restart Claude Code');
     console.log('');
   } catch (err) {
@@ -48,10 +49,9 @@ if (args[0] === 'start') {
     console.error('  ✗ Failed to configure Claude Code automatically.');
     console.error('    Make sure Claude Code is installed, or run manually:');
     console.error('');
-    console.error('    claude mcp add gemini-browser-mcp -- npx gemini-browser-mcp start');
+    console.error(`    claude mcp add gemini-browser-mcp -- node "${server}"`);
     console.error('');
-    console.error('    Need the Chrome extension? Get it here:');
-    console.error('    https://github.com/Walkoud/gemini-browser-mcp');
+    console.error('    Load chrome-extension from this checkout.');
     console.error('');
   }
 }

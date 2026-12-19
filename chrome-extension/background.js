@@ -1,222 +1,190 @@
-let ws = null;
-let reconnectTimer = null;
-let pendingResponseObj = null;
-let keepaliveTimer = null;
+const sites = {
+  gemini: 'https://gemini.google.com/app',
+  muse: 'https://muse.ai/',
+};
+const busy = new Set();
+let museTab;
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+let socket;
 
-// Tab tracking — which Gemini tabs are open and which one is "focused"
-let geminiTabIds = new Set();
-let focusedTabId = null;
-let currentMode = null;  // { model, extendedThinking } from last response
-
-// ── Tab management ──────────────────────────────────────────────
-
-function trackTab(tabId, url) {
-  const isGemini = url && url.startsWith('https://gemini.google.com');
-  const had = geminiTabIds.has(tabId);
-
-  if (isGemini && !had) {
-    geminiTabIds.add(tabId);
-    // Auto-focus the first available tab
-    if (focusedTabId === null) {
-      focusedTabId = tabId;
-    }
-  } else if (!isGemini && had) {
-    geminiTabIds.delete(tabId);
-    if (focusedTabId === tabId) {
-      focusedTabId = geminiTabIds.values().next().value || null;
-    }
-  }
+async function tabsFor(site) {
+  return chrome.tabs.query({ url: new URL(sites[site]).origin + '/*' });
 }
 
-// Listen for tab changes
-chrome.tabs.onCreated.addListener((tab) => {
-  if (tab.url) trackTab(tab.id, tab.url);
-});
-
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  const url = changeInfo.url || tab.url;
-  if (url) trackTab(tabId, url);
-});
-
-chrome.tabs.onRemoved.addListener((tabId) => {
-  const had = geminiTabIds.has(tabId);
-  geminiTabIds.delete(tabId);
-  if (focusedTabId === tabId) {
-    focusedTabId = geminiTabIds.values().next().value || null;
-  }
-});
-
-// Initial scan of already-open Gemini tabs
-chrome.tabs.query({ url: 'https://gemini.google.com/*' }).then((tabs) => {
-  for (const tab of tabs) {
-    geminiTabIds.add(tab.id);
-    if (focusedTabId === null) focusedTabId = tab.id;
-  }
-});
-
-// ── WebSocket connection to local server ────────────────────────
-
-function connect() {
-  if (ws?.readyState === WebSocket.OPEN) return;
-
-  ws = new WebSocket('ws://localhost:8085');
-
-  ws.onopen = () => {
-    console.log('[Bridge BG] WebSocket connected');
-    ws.send(JSON.stringify({ action: 'identify', role: 'extension' }));
-    if (pendingResponseObj) {
-      console.log('[Bridge BG] Sending pending response for req', pendingResponseObj.requestId);
-      ws.send(JSON.stringify(pendingResponseObj));
-      pendingResponseObj = null;
-    }
-    startKeepalive();
-  };
-
-  ws.onmessage = async (event) => {
-    const data = JSON.parse(event.data);
-    if (data.action === 'ask') {
-      pendingResponseObj = null;
-      try {
-        // Use the focused tab, or fall back to any available Gemini tab
-        let tabId = focusedTabId;
-        if (tabId === null || !geminiTabIds.has(tabId)) {
-          tabId = geminiTabIds.values().next().value;
-          if (tabId) focusedTabId = tabId;
-        }
-
-        if (!tabId) {
-          ws.send(JSON.stringify({
-            text: 'Error: No Gemini tab open. Open https://gemini.google.com first.',
-            requestId: data.requestId
-          }));
-          return;
-        }
-
-        chrome.tabs.sendMessage(tabId, {
-          action: 'inject', prompt: data.prompt, requestId: data.requestId
-        }).catch((err) => {
-          console.error('[Bridge BG] Message send error:', err);
-          ws.send(JSON.stringify({
-            text: `Error sending to content script: ${err.message}. Please refresh the Gemini tab.`,
-            requestId: data.requestId
-          }));
-        });
-      } catch (e) {
-        console.error('[Bridge BG] Error:', e);
-        ws.send(JSON.stringify({
-          text: `Error: ${e.message}`,
-          requestId: data.requestId
-        }));
+async function targetTab(site) {
+  const tabs = await tabsFor(site);
+  const saved = await chrome.storage.session.get([site, 'musePath']);
+  const id = saved[site];
+  const path = site === 'muse' && saved.musePath;
+  const url = path ? new URL(path, sites.muse).href : sites[site];
+  let tab = tabs.find(t => t.id === id);
+  if (site === 'gemini') {
+    tab ??= tabs[0];
+  } else if (!tab || (path && new URL(tab.url).pathname !== path)) {
+    tab = null;
+    // Never switch an unrelated chat in a tab that belongs to the user.
+    for (const candidate of tabs) {
+      const state = await chrome.tabs.sendMessage(candidate.id, { action: 'probe' }).catch(() => null);
+      if (state?.dedicated && (!path || new URL(candidate.url).pathname === path)) {
+        tab = candidate;
+        break;
       }
     }
+  }
+  tab ??= await chrome.tabs.create({ url, active: false });
+  await chrome.storage.session.set({ [site]: tab.id });
+  if (tab.discarded) await chrome.tabs.reload(tab.id);
+  return tab.id;
+}
+
+async function waitForPage(id, site) {
+  const deadline = Date.now() + 45000;
+  while (Date.now() < deadline) {
+    const tab = await chrome.tabs.get(id);
+    const state = await chrome.tabs.sendMessage(id, { action: 'probe' }).catch(() => null);
+    if (state?.site === site && state.ready) return;
+    if (state?.login || (tab.status === 'complete' && tab.url && !tab.url.startsWith(new URL(sites[site]).origin + '/'))) {
+      throw new Error('Sign in to ' + site + ' in Chrome, then try again.');
+    }
+    await delay(400);
+  }
+  throw new Error(site + ' is not ready. Check login and refresh the tab after updating the extension.');
+}
+
+async function run(data, client) {
+  const { site = 'gemini', kind = 'chat', prompt, requestId } = data;
+  if (!Object.hasOwn(sites, site) || !['chat', 'image', 'video'].includes(kind) ||
+      (site === 'gemini' && kind !== 'chat') || typeof prompt !== 'string' || !prompt.trim()) {
+    throw new Error('Invalid bridge request');
+  }
+  if (busy.has(site)) throw new Error(site + ' is busy. Wait for the current request.');
+  busy.add(site);
+  try {
+    const id = await targetTab(site);
+    if (site === 'muse') museTab = id;
+    await waitForPage(id, site);
+    if (client.readyState !== WebSocket.OPEN) throw new Error('Bridge disconnected');
+    // Retry readiness probes only. A lost reply must never cause a second generation.
+    const { musePath } = await chrome.storage.session.get('musePath');
+    const result = await chrome.tabs.sendMessage(id, { action: 'inject', site, kind, prompt, requestId, pinned: site === 'muse' && musePath });
+    if (!result?.text) throw new Error('No result. Check the chat before retrying.');
+    return result;
+  } finally {
+    busy.delete(site);
+    if (site === 'muse') museTab = undefined;
+  }
+}
+
+// A content script supplies only a temporary same-site blob and a validated format.
+// The MCP caller cannot specify a download URL, filename, or destination.
+async function saveMedia({ url, format }) {
+  if (!url.startsWith('blob:https://muse.ai/') || !['png','jpg','webp','mp4','webm'].includes(format)) {
+    throw new Error('Unsupported Muse file');
+  }
+  const id = await chrome.downloads.download({
+    url, filename: 'Muse/muse-' + Date.now() + '.' + format, conflictAction: 'uniquify', saveAs: false,
+  });
+  const deadline = Date.now() + 120000;
+  while (Date.now() < deadline) {
+    const [item] = await chrome.downloads.search({ id });
+    if (item?.state === 'complete' && item.bytesReceived > 0) return item.filename;
+    if (!item || item.state === 'interrupted') throw new Error(item?.error || 'Download interrupted');
+    await delay(500);
+  }
+  throw new Error('Download not confirmed. Check Chrome downloads.');
+}
+
+async function status() {
+  const tabs = await tabsFor('gemini');
+  const { gemini, muse } = await chrome.storage.session.get(['gemini', 'muse']);
+  const focusedTabId = tabs.find(t => t.id === gemini)?.id ?? tabs[0]?.id;
+  const mode = focusedTabId && await chrome.tabs.sendMessage(focusedTabId, { action: 'getMode' }).catch(() => null);
+  const museState = muse && await chrome.tabs.sendMessage(muse, { action: 'probe' }).catch(() => null);
+  return {
+    connected: socket?.readyState === WebSocket.OPEN, focusedTabId, mode,
+    tabs: tabs.map(t => ({ tabId: t.id, title: t.title, focused: t.id === focusedTabId })),
+    museReady: !!museState?.dedicated,
   };
-
-  ws.onclose = () => {
-    console.log('[Bridge BG] WebSocket disconnected, reconnecting in 3s...');
-    stopKeepalive();
-    ws = null;
-    reconnectTimer = setTimeout(connect, 3000);
-  };
-
-  ws.onerror = () => ws?.close();
 }
 
-function startKeepalive() {
-  stopKeepalive();
-  keepaliveTimer = setInterval(() => {
-    if (ws?.readyState === WebSocket.OPEN) {
-      try { ws.send(JSON.stringify({ action: 'ping' })); } catch {}
-    }
-  }, 10_000);
-}
-
-function stopKeepalive() {
-  if (keepaliveTimer) {
-    clearInterval(keepaliveTimer);
-    keepaliveTimer = null;
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  const fromMuse = sender.tab?.id === museTab && sender.origin === 'https://muse.ai' && busy.has('muse');
+  if (msg.action === 'bindThread' && fromMuse && /^\/thread\/[\w-]+\/?$/.test(msg.path)) {
+    chrome.storage.session.get('musePath').then(async ({ musePath }) => {
+      if (musePath && musePath !== msg.path) return reply(false);
+      await chrome.storage.session.set({ musePath: msg.path });
+      reply(true);
+    });
+    return true;
   }
-}
-
-// ── Message handlers ────────────────────────────────────────────
-
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  // Keepalive ping from content script
-  if (message.action === 'ping') {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      connect();
-    }
-    return;
+  if (msg.action === 'saveMedia' && fromMuse) {
+    saveMedia(msg).then(path => reply({ path }), e => reply({ error: e.message }));
+    return true;
   }
-
-  // Response from content script (Gemini result)
-  if (message.action === 'response') {
-    if (message.mode) {
-      currentMode = message.mode;
-      console.log(`[Bridge BG] Response from ${message.mode.model}${message.mode.extendedThinking ? ' + Extended' : ''}, req ${message.requestId}`);
-    }
-    const respMsg = { text: message.text, requestId: message.requestId };
-    if (ws?.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(respMsg));
-    } else {
-      console.log('[Bridge BG] WebSocket not open, queueing response for req', message.requestId);
-      pendingResponseObj = respMsg;
-      connect();
-    }
-    return;
+  if (msg.action === 'getStatus') {
+    connect();
+    status().then(reply);
+    return true;
   }
-
-  // Status request from popup
-  if (message.action === 'getStatus') {
-    const tabIds = [...geminiTabIds];
-    const tabs = [];
-    let completed = 0;
-
-    const sendFinalResponse = () => {
-      // Query the focused tab for its current Gemini mode
-      const maybeQueryMode = focusedTabId
-        ? chrome.tabs.sendMessage(focusedTabId, { action: 'getMode' })
-            .then((mode) => { if (mode) currentMode = mode; })
-            .catch(() => {})
-        : Promise.resolve();
-
-      maybeQueryMode.then(() => {
-        sendResponse({ connected: !!(ws && ws.readyState === WebSocket.OPEN), tabs, focusedTabId, mode: currentMode });
-      });
-    };
-
-    if (tabIds.length === 0) {
-      sendFinalResponse();
-      return true;
-    }
-
-    for (const tabId of tabIds) {
-      chrome.tabs.get(tabId).then((tab) => {
-        tabs.push({ tabId, title: tab.title, focused: tabId === focusedTabId });
-        completed++;
-        if (completed === tabIds.length) sendFinalResponse();
-      }).catch(() => {
-        geminiTabIds.delete(tabId);
-        if (focusedTabId === tabId) focusedTabId = [...geminiTabIds][0] || null;
-        completed++;
-        if (completed === tabIds.length) sendFinalResponse();
-      });
-    }
-    return true; // Keep channel open for async sendResponse
-  }
-
-  // Focus a specific tab from popup
-  if (message.action === 'focusTab') {
-    const tabId = message.tabId;
-    if (geminiTabIds.has(tabId)) {
-      focusedTabId = tabId;
-      // Also bring the tab to the foreground
-      chrome.tabs.update(tabId, { active: true }).catch(() => {});
-    }
-    sendResponse({ success: true });
-    return;
+  if (msg.action === 'focusTab') {
+    tabsFor('gemini').then(async tabs => {
+      if (tabs.some(t => t.id === msg.tabId)) {
+        await chrome.storage.session.set({ gemini: msg.tabId });
+        await chrome.tabs.update(msg.tabId, { active: true });
+      }
+      reply({});
+    });
+    return true;
   }
 });
 
-// ── Startup ──────────────────────────────────────────────────────
+const bridgeHost = '127.0.0.1:8085';
+let probing = false;
+let retryTimer;
 
+async function connect() {
+  if (probing || (socket && socket.readyState <= WebSocket.OPEN)) return;
+  clearTimeout(retryTimer);
+  // Chrome records failed WebSocket handshakes even when onerror is handled.
+  // A HEAD request checks reachability only (the WS server returns HTTP 426).
+  probing = true;
+  try {
+    await fetch('http://' + bridgeHost + '/', {
+      method: 'HEAD', mode: 'no-cors', credentials: 'omit', cache: 'no-store',
+      signal: AbortSignal.timeout(2000),
+    });
+  } catch {
+    retryTimer = setTimeout(connect, 3000);
+    return;
+  } finally {
+    probing = false;
+  }
+
+  const client = socket = new WebSocket('ws://' + bridgeHost);
+  const send = message => {
+    if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(message));
+  };
+  let keepalive;
+  client.onopen = () => {
+    send({ action: 'identify', role: 'extension', protocol: 2 });
+    keepalive = setInterval(() => send({ action: 'ping' }), 15000);
+  };
+  client.onmessage = async event => {
+    const data = JSON.parse(event.data);
+    if (data.action !== 'ask') return;
+    try {
+      send({ ...await run(data, client), requestId: data.requestId });
+    } catch (error) {
+      send({ text: 'Error: ' + error.message, isError: true, requestId: data.requestId });
+    }
+  };
+  client.onclose = () => {
+    clearInterval(keepalive);
+    retryTimer = setTimeout(connect, 3000);
+  };
+}
+
+// Wake the MV3 worker even when no page is open and the local server started later.
+chrome.alarms.onAlarm.addListener(connect);
+chrome.alarms.create('bridge-reconnect', { periodInMinutes: 0.5 });
 connect();
